@@ -1,4 +1,4 @@
-# SuporteApp 🚀
+# SuporteApp 
 
 O **SuporteApp** é uma ferramenta projetada para agilizar o atendimento de suporte técnico, permitindo acesso rápido a scripts de texto e automação de abertura de IPs/portas.
 
