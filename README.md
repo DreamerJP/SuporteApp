@@ -63,3 +63,18 @@ cd Script
 ```
 
 O executável sai em `Script\dist\SuporteApp.exe`.
+
+## Publicar uma versão nova
+
+1. Atualizar o número da versão em `APP_VERSION` (`Script\SuporteApp.py`) e em `Script\version_info.txt`.
+2. Gerar o executável (seção acima).
+3. Publicar no GitHub uma versão com a tag `vX.Y.Z` e o `SuporteApp.exe` anexado.
+4. Calcular a impressão digital do executável publicado:
+
+   ```
+   (Get-FileHash Script\dist\SuporteApp.exe -Algorithm SHA256).Hash.ToLower()
+   ```
+
+5. Só depois da versão publicada, atualizar o `version.json` na raiz: `version`, `download_url` e `sha256` (o resultado do passo 4).
+
+Se o `sha256` não bater com o executável publicado, o atualizador recusa o arquivo e o programa continua na versão atual; basta corrigir o `version.json`.
