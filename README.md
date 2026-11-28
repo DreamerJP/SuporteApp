@@ -16,6 +16,26 @@ O desenvolvimento da versão desktop (Windows `.exe`) foi oficialmente **encerra
 
 ## Histórico de Versões (Desktop)
 
+### <h1>Versão 3.6.1 (revisão bônus):</h1>
+
+Revisão geral de manutenção da versão final. Não é uma retomada do desenvolvimento: nenhuma função nova, só correções e organização. Os dados da 3.6 (`config.txt`, `texts.json`, `notepad.json`) abrem sem alteração.
+
+- Fechar a janela salva o bloco de notas.
+- As notas não ganham mais uma linha em branco a cada abertura.
+- Links do "Sobre" voltaram a abrir.
+- Salvar um botão mantém a aba da categoria aberta.
+- Categoria digitada ao criar ou editar um botão já vira aba.
+- Abas não descem para baixo dos botões ao criar, renomear ou excluir categoria.
+- Sem limite de 80 botões: rolagem horizontal quando não cabem na janela.
+- Lápis de botões idênticos edita o botão certo.
+- Arrastar solta o botão na posição apontada.
+- Desfazer (Ctrl+Z) volta um passo por vez.
+- Imagem de fundo padrão embutida: não pede mais a imagem quando ela não está ao lado do executável.
+- Dados e recordes do jogo sempre na pasta do programa, de onde quer que ele seja aberto.
+- Arquivos gravados de forma segura: uma queda no meio não corrompe os dados.
+- Atualizador refeito: confere o arquivo baixado e troca o executável sem fechar nada à força.
+- Executável com metade do tamanho.
+
 ### <h1>Versão 3.6 (Final):</h1>
 
 - Última versão para PC.
@@ -23,9 +43,7 @@ O desenvolvimento da versão desktop (Windows `.exe`) foi oficialmente **encerra
 - IP Opener nativo e configurável.
 - Sistema de abas por categoria.
 
-### <h1>Versão 3.6:</h1>
-
-![SuporteApp3.6](https://github.com/user-attachments/assets/2025a806-b37f-473c-afc2-7c4062177e5f5)
+![SuporteApp3.6](https://github.com/user-attachments/assets/2025a806-b37f-473c-afc2-7c4062177e5f)
 
 ### <h1>Versão 1.0:</h1>
 
@@ -33,7 +51,15 @@ O desenvolvimento da versão desktop (Windows `.exe`) foi oficialmente **encerra
 
 ---
 
-## Desenvolvimento Antigo (PC)
+## Gerar o executável
 
-Para fins de legado, o comando para criar o executável da versão 3.6 era:
-`pyinstaller --onefile --noconsole --icon="ico.ico" --add-data "ico.ico;." --version-file=version_info.txt --runtime-tmpdir=. SuporteApp.py`
+Python 3.13, no Windows:
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+cd Script
+..\.venv\Scripts\pyinstaller SuporteApp.spec
+```
+
+O executável sai em `Script\dist\SuporteApp.exe`.

@@ -16,18 +16,19 @@ from tkinter import (
     colorchooser,
 )
 import json
-import pygame
-import random
+import hashlib
 import subprocess
-import tempfile
-import requests
 import time
 import shutil
 import traceback
+import urllib.request
 import webbrowser
+import winsound
 import re
 import threading
 from typing import Optional, Dict, List, Tuple, Any
+
+from snake_game import SnakeGame
 
 try:
     import keyboard
@@ -35,15 +36,8 @@ except ImportError:
     keyboard = None
 
 
-def get_resource_path(relative_path):
-    """Obtém o caminho absoluto para um recurso, considerando se está em modo desenvolvimento ou executável."""
-    if getattr(sys, "frozen", False):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.abspath(".")
-
-    return os.path.join(base_path, relative_path)
-
+APP_VERSION = "3.6.1"
+VERSION_URL = "https://raw.githubusercontent.com/DreamerJP/SuporteApp/main/version.json"
 
 # Constantes para cores e caminhos de arquivo
 DEFAULT_BG_COLOR = "#FFFFFF"  # Cor de fundo padrão
@@ -52,48 +46,34 @@ DEFAULT_BG_IMAGE_PATH = "background.png"
 CONFIG_FILE = "config.txt"
 TEXTS_FILE = "texts.json"
 NOTEPAD_FILE = "notepad.json"
+SCORES_FILE = "scoresnake.dat"
 
 
-def handle_rmtree_error(func, path, exc_info):
-    """Manipulador de erros para shutil.rmtree: ajusta permissões para permitir a exclusão."""
-    import stat
-
-    if not os.access(path, os.W_OK):
-        os.chmod(path, stat.S_IWUSR)
-        func(path)
-    else:
-        raise
+def app_dir():
+    """Pasta dos arquivos do usuário: ao lado do executável, ou do código quando roda pelo fonte."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
 
 
-def cleanup_old_temp_dirs():
-    """
-    Limpa diretórios temporários antigos (_MEI*) no diretório do executável.
-    Essa função é executada no início do programa para evitar acúmulo de pastas temporárias.
-    """
-    try:
-        if not getattr(sys, "frozen", False):
-            return
+def get_resource_path(relative_path):
+    """Caminho de um recurso embutido no executável (ou da pasta do código)."""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
 
-        exe_dir = os.path.dirname(sys.executable)
-        current_temp_dir = getattr(sys, "_MEIPASS", None)
 
-        for entry in os.listdir(exe_dir):
-            entry_path = os.path.join(exe_dir, entry)
+def write_json_atomic(path, data, encoding=None, **dump_args):
+    """Grava num arquivo temporário e só então substitui: uma queda no meio não corrompe o original."""
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding=encoding) as file:
+        json.dump(data, file, **dump_args)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(tmp_path, path)
 
-            if (
-                os.path.isdir(entry_path)
-                and entry.startswith("_MEI")
-                and entry_path != current_temp_dir
-            ):
-                print(f"[CLEANUP] Tentando excluir: {entry_path}")
-                try:
-                    shutil.rmtree(entry_path, ignore_errors=True)
-                    print(f"[CLEANUP] Diretório excluído: {entry_path}")
-                except Exception as e:
-                    print(f"[CLEANUP] Erro ao excluir {entry_path}: {str(e)}")
 
-    except Exception as main_error:
-        print(f"[CLEANUP] Erro crítico durante a limpeza: {str(main_error)}")
+def parse_version(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text))
 
 
 class Updater:
@@ -107,161 +87,106 @@ class Updater:
 
     def __init__(self, current_version):
         self.current_version = current_version
-        self.version_url = (
-            "https://raw.githubusercontent.com/DreamerJP/SuporteApp/main/version.json"
-        )
+        self.version_url = VERSION_URL
 
     def check_for_updates(self) -> Optional[Dict[str, Any]]:
-        """
-        Verifica se há uma nova versão consultando a URL definida.
-
-        Retorna:
-            dict ou None: Informações da nova versão, se disponível.
-        """
+        """Retorna as informações da versão publicada, se for mais nova que a atual."""
         try:
-            response = requests.get(self.version_url)
-            response.raise_for_status()
-            version_info = response.json()
-            if version_info["version"] > self.current_version:
+            with urllib.request.urlopen(self.version_url, timeout=10) as response:
+                version_info = json.load(response)
+            if parse_version(version_info["version"]) > parse_version(
+                self.current_version
+            ):
                 return version_info
-            return None
         except Exception as e:
             print(f"Erro ao verificar atualizações: {e}")
-            return None
+        return None
 
-    def download_and_install(self, download_url: str) -> None:
+    @staticmethod
+    def remove_leftovers():
         """
-        Faz o download do novo executável, cria e valida o script BAT para substituição e reinicia o aplicativo.
+        Apaga a cópia antiga deixada pela última atualização. Ela só pode ser apagada
+        depois que o programa antigo termina de fechar, por isso tenta por alguns segundos.
+        """
+        if not getattr(sys, "frozen", False):
+            return
+        exe_dir = os.path.dirname(sys.executable)
 
-        Parâmetros:
-            download_url (str): URL para download do novo executável.
+        def stale_extract_dirs():
+            # Só para quem vem da 3.6: ela extraía em pastas _MEI ao lado do executável e as
+            # deixava para trás quando o próprio atualizador a fechava à força. Esta versão
+            # extrai na pasta temporária do Windows; se o executável estiver nessa pasta,
+            # as _MEI dela são de programas em uso e não podem ser tocadas.
+            # Pode ser removido numa versão posterior.
+            if os.path.normcase(exe_dir) == os.path.normcase(
+                os.path.dirname(sys._MEIPASS)
+            ):
+                return []
+            return [
+                os.path.join(exe_dir, name)
+                for name in os.listdir(exe_dir)
+                if name.startswith("_MEI") and os.path.isdir(os.path.join(exe_dir, name))
+            ]
+
+        def remove():
+            for _ in range(15):
+                pending = False
+                for suffix in (".old", ".new"):
+                    path = sys.executable + suffix
+                    try:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    except OSError:
+                        pending = True
+                for path in stale_extract_dirs():
+                    shutil.rmtree(path, ignore_errors=True)
+                    if os.path.exists(path):
+                        pending = True
+                if not pending:
+                    return
+                time.sleep(1)
+
+        threading.Thread(target=remove, daemon=True).start()
+
+    def download(self, version_info: Dict[str, Any]) -> str:
+        """Baixa o novo executável ao lado do atual e confere se ele está íntegro."""
+        new_path = sys.executable + ".new"
+        with urllib.request.urlopen(
+            version_info["download_url"], timeout=60
+        ) as response, open(new_path, "wb") as file:
+            shutil.copyfileobj(response, file)
+
+        with open(new_path, "rb") as file:
+            content = file.read()
+        expected_hash = version_info.get("sha256")
+        if not content.startswith(b"MZ") or (
+            expected_hash
+            and hashlib.sha256(content).hexdigest() != expected_hash.lower()
+        ):
+            os.remove(new_path)
+            raise ValueError("O arquivo baixado não é o executável esperado.")
+        return new_path
+
+    @staticmethod
+    def install_and_restart(new_path: str) -> None:
         """
+        Troca o executável por renomeação: o Windows permite renomear um executável
+        em uso, mas não sobrescrevê-lo. Em caso de falha, o original volta ao lugar.
+        """
+        current = sys.executable
+        old_path = current + ".old"
+        if os.path.exists(old_path):
+            os.remove(old_path)
+        os.replace(current, old_path)
         try:
-            current_exe = sys.executable
-            print(f"[DEBUG] Caminho atual: {current_exe}")
-
-            response = requests.get(download_url)
-            response.raise_for_status()
-
-            with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as temp_file:
-                temp_file.write(response.content)
-                new_exe_path = temp_file.name
-                print(f"[DEBUG] Novo executável: {new_exe_path}")
-
-            bat_content = self.generate_bat_script(current_exe, new_exe_path)
-            bat_path = self.write_and_validate_bat(
-                bat_content, current_exe, new_exe_path
-            )
-
-            subprocess.Popen(
-                [bat_path],
-                shell=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-            time.sleep(2)  # Pequena pausa para garantir que o script BAT seja iniciado
-            sys.exit(0)
-        except Exception as e:
-            print(f"Falha crítica na atualização: {str(e)}")
-            messagebox.showerror("Erro de Atualização", f"Detalhes: {str(e)}")
-
-    def generate_bat_script(self, old_exe, new_exe):
-        """
-        Gera o conteúdo do script BAT necessário para atualizar o executável.
-
-        Parâmetros:
-            old_exe (str): Caminho do executável atual.
-            new_exe (str): Caminho do novo executável baixado.
-
-        Retorna:
-            str: Conteúdo do script BAT.
-        """
-        old_exe = os.path.normpath(os.path.abspath(old_exe))
-        new_exe = os.path.normpath(os.path.abspath(new_exe))
-        return f"""@@echo off
-chcp 65001 >nul
-setlocal enabledelayedexpansion
-
-:: === DADOS EMBUTIDOS ===
-set "OLD_EXE={old_exe}"
-set "NEW_EXE={new_exe}"
-
-:: === Encerrando processo atual ===
-echo Encerrando processo atual...
-for %%I in ("%OLD_EXE%") do set "EXE_NAME=%%~nxI"
-taskkill /IM "!EXE_NAME!" /F >nul 2>&1
-
-:: === VALIDAÇÃO DOS CAMINHOS ===
-if not exist "%OLD_EXE%" (
-    echo ERRO: Executável original não encontrado
-    echo [DEBUG] Caminho verificado: %OLD_EXE%
-    pause
-    exit /b 1
-)
-
-if not exist "%NEW_EXE%" (
-    echo ERRO: Novo executável não encontrado
-    echo [DEBUG] Caminho verificado: %NEW_EXE%
-    pause
-    exit /b 1
-)
-
-:: === LÓGICA DE ATUALIZAÇÃO ===
-set "MAX_TENTATIVAS=10"
-:loop_substituicao
-del /F /Q "%OLD_EXE%" >nul 2>&1
-
-if exist "%OLD_EXE%" (
-    echo Aguardando liberação do arquivo...
-    timeout /t 1 /nobreak >nul
-    set /a MAX_TENTATIVAS-=1
-    if !MAX_TENTATIVAS! GTR 0 goto loop_substituicao
-    
-    echo Falha crítica: Não foi possível substituir o arquivo
-    pause
-    exit /b 1
-)
-
-move /Y "%NEW_EXE%" "%OLD_EXE%" >nul || (
-    echo ERRO: Falha ao mover novo executável
-    pause
-    exit /b 1
-)
-
-echo Reiniciando aplicação...
-start "" "%OLD_EXE%"
-exit /b 0
-"""
-
-    def write_and_validate_bat(self, content, old_exe, new_exe):
-        """
-        Escreve o arquivo BAT com codificação UTF-8 com BOM e valida se os caminhos estão corretos.
-
-        Parâmetros:
-            content (str): Conteúdo do script BAT.
-            old_exe (str): Caminho do executável atual.
-            new_exe (str): Caminho do novo executável.
-
-        Retorna:
-            str: Caminho completo do script BAT escrito.
-        """
-        old_exe = os.path.normpath(os.path.abspath(old_exe))
-        new_exe = os.path.normpath(os.path.abspath(new_exe))
-        bat_path = os.path.join(tempfile.gettempdir(), "update_script.bat")
-
-        # Escreve com codificação UTF-8 com BOM
-        with open(bat_path, "w", encoding="utf-8-sig") as f:
-            f.write(content)
-
-        # Verificação crítica
-        with open(bat_path, "r", encoding="utf-8-sig") as f:
-            content_read = f.read()
-            if old_exe not in content_read or new_exe not in content_read:
-                raise ValueError("Falha na geração do script de atualização")
-
-        return bat_path
+            os.replace(new_path, current)
+        except OSError:
+            os.replace(old_path, current)
+            raise
+        # Sem isto, o executável novo herda a pasta temporária do atual e o
+        # fechamento do atual falha ao apagá-la (aviso "Failed to remove temporary directory").
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        subprocess.Popen([current], cwd=os.path.dirname(current), env=env)
 
 
 class ConfigManager:
@@ -272,7 +197,7 @@ class ConfigManager:
     """
 
     def __init__(self):
-        self.config_path = os.path.join(os.path.dirname(sys.executable), CONFIG_FILE)
+        self.config_path = os.path.join(app_dir(), CONFIG_FILE)
         self.default_config = {
             "bg_image_path": DEFAULT_BG_IMAGE_PATH,
             "sound_enabled": True,
@@ -310,8 +235,7 @@ class ConfigManager:
 
     def save_config(self):
         """Salva as configurações atuais no arquivo de configuração."""
-        with open(self.config_path, "w") as file:
-            json.dump(self.config, file)
+        write_json_atomic(self.config_path, self.config)
 
 
 class TextManager:
@@ -320,7 +244,7 @@ class TextManager:
     """
 
     def __init__(self):
-        self.texts_path = os.path.join(os.path.dirname(sys.executable), TEXTS_FILE)
+        self.texts_path = os.path.join(app_dir(), TEXTS_FILE)
         self.texts = self.load_texts()
         # Dicionário para armazenar as categorias
         self.categories = self.extract_categories()
@@ -352,8 +276,9 @@ class TextManager:
 
     def save_texts(self):
         """Salva os textos atuais no arquivo de configuração, mantendo a formatação UTF-8."""
-        with open(self.texts_path, "w", encoding="utf-8") as file:
-            json.dump(self.texts, file, ensure_ascii=False, indent=4)
+        write_json_atomic(
+            self.texts_path, self.texts, encoding="utf-8", ensure_ascii=False, indent=4
+        )
 
     def extract_categories(self):
         """Extrai as categorias únicas dos textos carregados."""
@@ -414,7 +339,7 @@ class NotepadManager:
     """
 
     def __init__(self):
-        self.notepad_path = os.path.join(os.path.dirname(sys.executable), NOTEPAD_FILE)
+        self.notepad_path = os.path.join(app_dir(), NOTEPAD_FILE)
 
     def load_notepad(self):
         """
@@ -441,8 +366,9 @@ class NotepadManager:
             tags (list): Lista de tags aplicadas ao texto.
         """
         data = {"text": content, "tags": tags}
-        with open(self.notepad_path, "w", encoding="utf-8") as file:
-            json.dump(data, file, ensure_ascii=False, indent=4)
+        write_json_atomic(
+            self.notepad_path, data, encoding="utf-8", ensure_ascii=False, indent=4
+        )
 
 
 class Tooltip:
@@ -506,14 +432,13 @@ class SupportApp:
         self.root.title("SuporteApp")
 
         try:
-            if getattr(sys, "frozen", False):
-                icon_path = os.path.join(sys._MEIPASS, "ico.ico")
-                self.root.iconbitmap(icon_path)
+            self.root.iconbitmap(get_resource_path("ico.ico"))
         except Exception as e:
             print(f"Icone não carregado: {e}")
 
-        self.current_version = "3.6 Final"
+        self.current_version = APP_VERSION
         self.updater = Updater(self.current_version)
+        self.updating = False
         self.check_updates()
 
         # Inicializa os gerenciadores
@@ -525,7 +450,6 @@ class SupportApp:
         self.config = self.config_manager.config
         self.texts = self.text_manager.texts
 
-        # Inicialização do áudio com sistema de fallback
         self.initialize_audio()
 
         # Variável para armazenar a categoria atual
@@ -555,46 +479,34 @@ class SupportApp:
         )
         self.setup_ip_opener()
 
+        self.window_size_job = None
         self.setup_ui()
-        self.audio_available = False
-        self.click_sound = None
-        self.initialize_audio()
 
-        # Inicializa pilhas de undo
         self.undo_stack = []
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def on_close(self):
+        """Ao fechar a janela, grava as notas e o tamanho pendente antes de sair."""
+        self.save_notepad()
+        if self.window_size_job:
+            self.root.after_cancel(self.window_size_job)
+            self.store_window_size()
+        if keyboard:
+            try:
+                keyboard.unhook_all()
+            except Exception:
+                pass
+        self.root.destroy()
 
     def initialize_audio(self):
-        """Inicializa o sistema de áudio com fallback e logging apropriado."""
-        self.audio_available = False
-        self.click_sound = None
+        self.click_sound = get_resource_path("click.wav")
+        self.audio_available = os.path.exists(self.click_sound)
 
-        if not self.config["sound_enabled"]:
-            print("[ÁUDIO] Som desativado nas configurações.")
-            return
-
-        try:
-            pygame.mixer.quit()  # Garante que não há instância anterior
-            pygame.mixer.init()
-            self.audio_available = True
-            print("[ÁUDIO] Sistema de áudio inicializado com sucesso.")
-
-            try:
-                sound_path = get_resource_path("click.wav")
-                print(f"[ÁUDIO] Carregando som de: {sound_path}")
-                self.click_sound = pygame.mixer.Sound(sound_path)
-                print(
-                    f"[ÁUDIO] Som carregado com sucesso! Duração: {self.click_sound.get_length():.3f}s"
-                )
-            except Exception as e:
-                print(f"[ÁUDIO] Aviso: Não foi possível carregar o som de clique: {e}")
-                self.audio_available = False
-
-        except Exception as e:
-            print(f"[ÁUDIO] Aviso: Sistema de áudio não disponível: {e}")
-            self.config["sound_enabled"] = False
-            self.config_manager.save_config()
-            print(
-                "[ÁUDIO] Som desativado automaticamente devido a problemas de inicialização."
+    def play_click(self):
+        if self.config["sound_enabled"] and self.audio_available:
+            winsound.PlaySound(
+                self.click_sound,
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
             )
 
     def check_updates(self) -> None:
@@ -615,13 +527,45 @@ class SupportApp:
 
     def _prompt_update(self, version_info: Dict[str, Any]) -> None:
         """Exibe o prompt de atualização na thread principal."""
+        if self.updating:
+            return
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo(
+                "Atualização Disponível",
+                f"Uma nova versão ({version_info['version']}) está disponível em:\n{version_info['download_url']}",
+            )
+            return
         if messagebox.askyesno(
             "Atualização Disponível",
             f"Uma nova versão ({version_info['version']}) está disponível. Deseja atualizar agora?",
         ):
-            # O download também pode ser movido para thread se desejado,
-            # mas como vai fechar o app, pode ser síncrono.
-            self.updater.download_and_install(version_info["download_url"])
+            self.updating = True
+            self.root.title("SuporteApp - baixando atualização...")
+            threading.Thread(
+                target=self._run_download, args=(version_info,), daemon=True
+            ).start()
+
+    def _run_download(self, version_info: Dict[str, Any]) -> None:
+        try:
+            new_path = self.updater.download(version_info)
+            self.root.after(0, self._finish_update, new_path)
+        except Exception as e:
+            error_msg = str(e)
+            self.root.after(0, self._update_failed, error_msg)
+
+    def _finish_update(self, new_path: str) -> None:
+        self.save_notepad()
+        try:
+            self.updater.install_and_restart(new_path)
+        except Exception as e:
+            self._update_failed(str(e))
+            return
+        self.on_close()
+
+    def _update_failed(self, error_msg: str) -> None:
+        self.updating = False
+        self.root.title("SuporteApp")
+        messagebox.showerror("Erro de Atualização", f"Detalhes: {error_msg}")
 
     def check_for_updates_manual(self) -> None:
         """Verifica atualizações manualmente (com feedback visual)."""
@@ -654,18 +598,6 @@ class SupportApp:
                 f"Você já está usando a versão mais recente ({self.current_version}).",
             )
 
-    def load_sound(self):
-        """
-        Inicializa o som para clique dos botões (usando pygame) e trata falhas de carregamento.
-        """
-        try:
-            sound_path = get_resource_path("click.wav")
-            self.click_sound = pygame.mixer.Sound(sound_path)
-        except Exception as e:
-            print(f"Erro ao carregar som: {e}")
-            self.config["sound_enabled"] = False
-            self.sound_menu.entryconfig(0, label="Erro - Som Desativado")
-
     def setup_ui(self):
         """Configura a interface gráfica (UI), criando canvas, botões, menus e blocos de notas."""
         self.root.configure(bg=self.config["bg_color"])
@@ -690,22 +622,29 @@ class SupportApp:
         self.update_button_styles()
 
     def save_window_size(self, event):
-        """
-        Salva o tamanho atual da janela, incluindo a posição.
-        Se a geometria não incluir a posição, adiciona a partir de winfo_x/y.
-        """
+        """Agenda a gravação para quando a janela parar de mudar (arrastar gera dezenas de eventos)."""
         if event.widget == self.root:
-            current_geometry = self.root.wm_geometry()
-            if not current_geometry:
-                return
-            if "+" not in current_geometry:
-                x = self.root.winfo_x()
-                y = self.root.winfo_y()
-                current_geometry += f"+{x}+{y}"
-            if self.config["notepad_expanded"]:
-                self.config["window_size_notepad"] = current_geometry
-            else:
-                self.config["window_size_normal"] = current_geometry
+            if self.window_size_job:
+                self.root.after_cancel(self.window_size_job)
+            self.window_size_job = self.root.after(500, self.store_window_size)
+
+    def store_window_size(self):
+        """Salva o tamanho atual da janela, incluindo a posição."""
+        self.window_size_job = None
+        current_geometry = self.root.wm_geometry()
+        if not current_geometry:
+            return
+        if "+" not in current_geometry:
+            x = self.root.winfo_x()
+            y = self.root.winfo_y()
+            current_geometry += f"+{x}+{y}"
+        key = (
+            "window_size_notepad"
+            if self.config["notepad_expanded"]
+            else "window_size_normal"
+        )
+        if self.config.get(key) != current_geometry:
+            self.config[key] = current_geometry
             self.config_manager.save_config()
 
     def create_tabs(self):
@@ -719,6 +658,10 @@ class SupportApp:
         # Criar aba para cada categoria
         for category in self.text_manager.categories:
             self.create_single_tab(category)
+
+        tab_names = ["Todas"] + self.text_manager.categories
+        if self.current_category in tab_names:
+            self.notebook.select(tab_names.index(self.current_category))
 
         # Bind para detectar mudança de aba
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
@@ -741,55 +684,49 @@ class SupportApp:
         if hasattr(self, "notebook"):
             self.notebook.destroy()
 
-        # Recriar as abas
+        # Recriar as abas, de volta acima dos botões
         self.create_tabs()
+        self.notebook.pack_configure(before=self.canvas)
 
     def create_canvas(self):
         self.canvas = tk.Canvas(self.main_container, bg=self.config["bg_color"])
         self.canvas.pack(fill="both", expand=True)
 
-    def load_bg_image(self):
-        """Carrega a imagem de fundo padrão ou personalizada"""
-        self.bg_image = None  # Inicializa bg_image como None
-
-        try:
-            self.bg_image = tk.PhotoImage(file=self.config["bg_image_path"])
-        except Exception as e:
-            print(f"Erro ao carregar imagem: {e}")
-
-            # Solicita ao usuário para selecionar uma nova imagem
-            if messagebox.askyesno(
-                "Imagem de Fundo Não Encontrada",
-                "O arquivo de imagem de fundo não foi encontrado. Deseja selecionar uma nova imagem?",
-            ):
-                new_image_path = self.select_bg_image()
-                if new_image_path:
-                    self.config["bg_image_path"] = new_image_path
-                    self.bg_image = tk.PhotoImage(file=new_image_path)
-                    self.config_manager.save_config()
-                else:
-                    # Se o usuário não selecionar uma nova imagem, inicia sem plano de fundo
-                    self.canvas.configure(bg=self.config["bg_color"])
-                    return
-
-        # Adiciona a imagem ao canvas já criado, se a imagem foi carregada com sucesso
-        if self.bg_image:
-            self.canvas.create_image(0, 0, image=self.bg_image, anchor="nw")
-
-    def select_bg_image(self):
-        file_path = filedialog.askopenfilename(
-            title="Selecione a imagem de fundo", filetypes=[("Image files", "*.png")]
+        # Sobreposta ao canvas para que aparecer/sumir não mude o tamanho dele
+        self.h_scrollbar = ttk.Scrollbar(
+            self.main_container, orient="horizontal", command=self.canvas.xview
         )
-        return file_path if file_path else DEFAULT_BG_IMAGE_PATH
+        self.canvas.configure(xscrollcommand=self.update_h_scrollbar)
+        self.root.bind_all("<MouseWheel>", self.on_mousewheel)
 
-    def create_widgets(self):
-        self.canvas = tk.Canvas(self.root, bg=self.config["bg_color"])
-        self.canvas.pack(fill="both", expand=True)
+    def update_h_scrollbar(self, first, last):
+        self.h_scrollbar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            self.h_scrollbar.place_forget()
+        else:
+            self.h_scrollbar.place(relx=0, rely=1, relwidth=1, anchor="sw")
+
+    def on_mousewheel(self, event):
+        widget = event.widget
+        if widget is self.canvas or getattr(widget, "master", None) is self.canvas:
+            self.canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def load_bg_image(self):
+        """Carrega a imagem configurada; se ela não existir, usa a imagem padrão embutida."""
+        self.bg_image = None
+        image_path = self.config["bg_image_path"]
+        if not os.path.isabs(image_path):
+            image_path = os.path.join(app_dir(), image_path)
+
+        for path in (image_path, get_resource_path(DEFAULT_BG_IMAGE_PATH)):
+            try:
+                self.bg_image = tk.PhotoImage(file=path)
+                break
+            except tk.TclError as e:
+                print(f"Erro ao carregar imagem: {e}")
 
         if self.bg_image:
             self.canvas.create_image(0, 0, image=self.bg_image, anchor="nw")
-
-        self.create_buttons()
 
     def create_buttons(self):
         # Limpar botões existentes
@@ -801,19 +738,17 @@ class SupportApp:
         button_width = 150
         button_height = 30
         padding = 5
-        max_colunas = 8
         bots_por_coluna = 10
-        # Filtra textos por categoria
-        filtered_texts = self.texts
+        # Filtra textos por categoria, guardando a posição de cada um na lista completa
+        entries = list(enumerate(self.texts))
         if self.current_category != "Todas":
-            filtered_texts = [
-                text
-                for text in self.texts
+            entries = [
+                (i, text)
+                for i, text in entries
                 if len(text) >= 3 and text[2] == self.current_category
             ]
-        # Map from filtered_texts index to self.texts index
-        filtered_indices = [self.texts.index(item) for item in filtered_texts]
-        for idx, text_item in enumerate(filtered_texts):
+        filtered_indices = [i for i, _ in entries]
+        for idx, (orig_idx, text_item) in enumerate(entries):
             # Garante que text_item sempre tenha 3 elementos
             if len(text_item) == 2:
                 text, resumo = text_item
@@ -822,8 +757,6 @@ class SupportApp:
                 text, resumo, category = text_item
             col = idx // bots_por_coluna
             linha = idx % bots_por_coluna
-            if col >= max_colunas:
-                break
             x = start_x + (col * 185)
             y = start_y + (linha * (button_height + padding))
             btn = ttk.Button(
@@ -854,9 +787,7 @@ class SupportApp:
                     self.canvas,
                     text="✏️",
                     width=2,
-                    command=lambda i=self.texts.index(text_item): self.open_edit_window(
-                        i
-                    ),
+                    command=lambda i=orig_idx: self.open_edit_window(i),
                 )
                 edit_window = self.canvas.create_window(
                     x + button_width + 5,
@@ -867,7 +798,7 @@ class SupportApp:
                     height=button_height,
                 )
                 self.button_windows.append(edit_window)
-        total_colunas = min(len(filtered_texts) // bots_por_coluna + 1, max_colunas)
+        total_colunas = (len(entries) - 1) // bots_por_coluna + 1
         total_width = start_x + (total_colunas * 185)
         total_height = start_y + (bots_por_coluna * (button_height + padding))
         self.canvas.config(scrollregion=(0, 0, total_width, total_height))
@@ -892,17 +823,15 @@ class SupportApp:
         start_idx = self._drag_data["start_idx"]
         if widget is None or start_idx is None:
             return
-        # Calculate new index based on mouse position
-        x = event.x_root - self.root.winfo_rootx()
-        y = event.y_root - self.root.winfo_rooty()
-        # Find which button position is closest
+        # Posição do mouse nas coordenadas dos botões (considera abas acima e rolagem)
+        x = self.canvas.canvasx(event.x_root - self.canvas.winfo_rootx())
+        y = self.canvas.canvasy(event.y_root - self.canvas.winfo_rooty())
         start_x, start_y = 10, 10
 
         button_height = 30
         padding = 5
-        max_colunas = 8
         bots_por_coluna = 10
-        col = max(0, min((x - start_x) // 185, max_colunas - 1))
+        col = max(0, (x - start_x) // 185)
         linha = max(
             0, min((y - start_y) // (button_height + padding), bots_por_coluna - 1)
         )
@@ -928,26 +857,7 @@ class SupportApp:
     def copy_to_clipboard(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-
-        # Reproduz som apenas se o sistema de áudio estiver disponível
-        if self.config["sound_enabled"] and self.audio_available and self.click_sound:
-            try:
-                channel = pygame.mixer.find_channel(True)
-                if channel:
-                    channel.play(self.click_sound)
-                    print(f"[ÁUDIO] Som tocando no canal: {channel}")
-                else:
-                    print("[ÁUDIO] Nenhum canal disponível")
-            except Exception as e:
-                print(f"[ÁUDIO] Erro ao reproduzir som: {e}")
-                self.audio_available = False
-        else:
-            if not self.config["sound_enabled"]:
-                print("[ÁUDIO] Som desativado nas configurações")
-            elif not self.audio_available:
-                print("[ÁUDIO] Sistema de áudio não disponível")
-            elif not self.click_sound:
-                print("[ÁUDIO] click_sound não carregado")
+        self.play_click()
 
     def open_edit_window(self, idx):
         edit_window = tk.Toplevel(self.root)
@@ -1006,6 +916,7 @@ class SupportApp:
             new_name = name_entry.get()
             if new_name and new_text:
                 self.texts[idx] = (new_text, new_name, category_var.get())
+                self.text_manager.add_category(category_var.get())
                 self.text_manager.save_texts()
                 self.update_category_menu()
                 self.refresh_gui()
@@ -1092,6 +1003,7 @@ class SupportApp:
 
             # Adiciona o texto com a categoria selecionada
             self.texts.append((new_text, new_name, category_var.get()))
+            self.text_manager.add_category(category_var.get())
             self.text_manager.save_texts()
             self.update_category_menu()
             self.refresh_gui()
@@ -1401,13 +1313,7 @@ class SupportApp:
 
                 print(f"[IP OPENER] IP detectado e aberto: {content}")
 
-                # Feedback sonoro opcional se áudio estiver ligado
-                if (
-                    self.config["sound_enabled"]
-                    and self.audio_available
-                    and self.click_sound
-                ):
-                    self.click_sound.play()
+                self.play_click()
         except Exception as e:
             print(f"[IP OPENER] Erro durante verificação: {e}")
 
@@ -1556,13 +1462,6 @@ class SupportApp:
         self.config["sound_enabled"] = not self.config["sound_enabled"]
         self.config_manager.save_config()
 
-        # Reinicializa o áudio quando ativa/desativa
-        if self.config["sound_enabled"]:
-            self.initialize_audio()
-        else:
-            self.click_sound = None
-            self.audio_available = False
-
         self.sound_menu.entryconfig(
             0,
             label=(
@@ -1706,7 +1605,7 @@ class SupportApp:
                     cursor="hand2",
                 )
                 lbl.grid(row=row, column=1, sticky="w", pady=6)
-                lbl.bind("<Button-1>", lambda e, url=link: self.open_link(url))
+                lbl.bind("<Button-1>", lambda e, url=link: webbrowser.open_new(url))
             else:
                 tk.Label(
                     dev_container,
@@ -1752,54 +1651,14 @@ class SupportApp:
         snake_label.place(relx=0.95, rely=0.95, anchor="se")
         snake_label.bind("<Button-1>", lambda e: self.start_snake_game(about_window))
 
-    def open_link(self, text):
-        """Abre links externos no navegador padrão"""
-        links = {
-            "DreamerJPMG@gmail.com": "mailto:DreamerJPMG@gmail.com",
-            "github.com/DreamerJP": "https://github.com/DreamerJP",
-        }
-        url = links.get(text, "")
-        if url:
-            webbrowser.open_new(url)
-
-    def add_snake_emoji_easter_egg(self, window):
-        """Adiciona o emoji de cobra como Easter Egg"""
-        snake_frame = tk.Frame(window, bg="#F0F0F0")
-        snake_frame.place(relx=1.0, rely=1.0, anchor="se")
-
-        snake_label = tk.Label(
-            snake_frame,
-            text="🐍",
-            font=("Arial", 16),
-            bg="#F0F0F0",
-            fg="#2a702a",
-            cursor="hand2",
-        )
-        snake_label.pack(padx=0, pady=0)  # Remover padding
-        snake_label.bind("<Button-1>", lambda e: self.start_snake_game(window))
-
     def start_snake_game(self, about_window):
         about_window.destroy()  # Fecha a janela "Sobre"
         try:
             snake_game = tk.Toplevel(self.root)  # Cria uma nova janela para o jogo
-            SnakeGame(snake_game)  # Inicializa o jogo Snake na nova janela
+            SnakeGame(snake_game, os.path.join(app_dir(), SCORES_FILE))
         except Exception as e:
             messagebox.showerror("Erro ao Iniciar o Jogo", f"Ocorreu um erro: {str(e)}")
             print(f"Erro detalhado: {traceback.format_exc()}")
-
-    def adjust_window_geometry(self):
-        # Obten a geometria atual da janela
-        current_geometry = self.root.geometry()
-        width, height, x, y = map(int, current_geometry.replace("x", "+").split("+"))
-
-        # Define a nova altura da janela com base no estado do bloco de notas
-        if self.config["notepad_expanded"]:
-            new_height = height + 200  # Aumenta a altura para acomodar o bloco de notas
-        else:
-            new_height = height - 200  # Reduz a altura para recolher o bloco de notas
-
-        # Aplica a nova geometria
-        self.root.geometry(f"{width}x{new_height}+{x}+{y}")
 
     def change_bg_image(self):
         file_path = filedialog.askopenfilename(filetypes=[("Image files", "*.png")])
@@ -2059,7 +1918,7 @@ class SupportApp:
             return  # Evita erros se o bloco de notas não estiver inicializado
 
         # Captura o texto e as tags
-        text = self.notepad_text.get("1.0", tk.END)
+        text = self.notepad_text.get("1.0", "end-1c")
         tags = self._capture_tags()
 
         # Adiciona o estado à pilha de undo
@@ -2087,12 +1946,16 @@ class SupportApp:
 
     def undo(self, event=None):
         """Desfaz a última ação."""
+        # O topo da pilha costuma ser o próprio estado atual; pula até achar um diferente
+        current = (self.notepad_text.get("1.0", "end-1c"), self._capture_tags())
+        while self.undo_stack and self.undo_stack[-1] == current:
+            self.undo_stack.pop()
         if not self.undo_stack:
-            return  # Nada para desfazer
+            return "break"
 
-        # Restaura o estado anterior
         text, tags = self.undo_stack.pop()
         self._restore_state(text, tags)
+        return "break"
 
     def _restore_state(self, text, tags):
         """Restaura o texto e as tags no bloco de notas."""
@@ -2126,16 +1989,8 @@ class SupportApp:
         self.notepad_text.insert(tk.END, "\n______________________\n")
 
     def save_notepad(self):
-        content = self.notepad_text.get("1.0", tk.END)
-        tags = []
-        for tag in self.notepad_text.tag_names():
-            if tag != "sel":
-                ranges = self.notepad_text.tag_ranges(tag)
-                for i in range(0, len(ranges), 2):
-                    start = ranges[i]
-                    end = ranges[i + 1]
-                    tags.append({"tag": tag, "start": str(start), "end": str(end)})
-        self.notepad_manager.save_notepad(content, tags)
+        content = self.notepad_text.get("1.0", "end-1c")
+        self.notepad_manager.save_notepad(content, self._capture_tags())
 
     def refresh_gui(self):
         """Atualiza toda a interface com as novas configurações"""
@@ -2143,7 +1998,7 @@ class SupportApp:
         current_geometry = self.root.wm_geometry()
         notepad_expanded = self.config["notepad_expanded"]
         notepad_content = (
-            self.notepad_text.get("1.0", tk.END).strip()
+            self.notepad_text.get("1.0", "end-1c")
             if hasattr(self, "notepad_text")
             else ""
         )
@@ -2234,942 +2089,8 @@ class SupportApp:
         self.refresh_gui()
 
 
-class SnakeGame:
-    """
-    Implementa o jogo Snake dentro de uma janela tkinter.
-
-    Responsável pela criação da tela de título, controle do jogo, movimento da cobra,
-    geração e desenho de maçãs e powerups, e gerenciamento dos scores.
-    """
-
-    def __init__(self, master):
-        self.master = master
-        self.master.title("Space Snake")
-        self.master.geometry("400x440")
-        self.master.configure(bg="black")
-
-        # Definições de tamanho do jogo
-        self.game_width = 400
-        self.game_height = (
-            400  # Alterado para garantir divisibilidade por 20 (tamanho da célula)
-        )
-        self.cell_size = 20
-
-        # Criar o canvas exatamente com o tamanho do campo de jogo, sem espaçamento adicional
-        self.canvas = tk.Canvas(
-            master,
-            width=self.game_width,
-            height=self.game_height,
-            bg="#0a0a2a",
-            highlightthickness=0,
-        )
-        # Força a aplicação das cores escuras após renderização do tema
-        self.master.after(100, lambda: self.master.configure(bg="black"))
-        self.master.after(100, lambda: self.canvas.configure(bg="#0a0a2a"))
-        self.canvas.pack(
-            fill="both", expand=False
-        )  # Removido expand=True para manter tamanho fixo
-
-        # Variáveis de estado do jogo
-        self.snake = [(200, 200), (220, 200), (240, 200)]
-        self.direction = "right"
-        self.direction_queue = []
-        self.apple = self.generate_apple()
-        self.score = 0
-        self.apples_eaten = 0
-        self.game_active = False
-        self.game_paused = False
-        self.speed = 120  # Velocidade inicial em ms
-        self.powerup_active = None
-        self.powerup_end_time = 0
-        self.active_powerup = None
-        self.powerup_spawn_time = 0
-        self.powerup_cooldown = 15  # Segundos entre powerups
-
-        # Elementos de UI
-        self.score_display = tk.Label(
-            self.master,
-            text="Pontuação: 0 | Velocidade: 100%",
-            bg="black",
-            fg="white",
-            font=("Arial", 10),
-        )
-        self.score_display.pack(fill="x", side="bottom", pady=0)
-
-        # Bind de teclas
-        self.master.bind("<w>", self.up)
-        self.master.bind("<a>", self.left)
-        self.master.bind("<s>", self.down)
-        self.master.bind("<d>", self.right)
-        self.master.bind("<space>", self.toggle_pause)
-
-        # Exibe a tela de título
-        self.show_title_screen()
-
-    def show_title_screen(self):
-        """
-        Exibe a tela de título com estrelas animadas, título e botão para iniciar o jogo.
-        """
-        self.create_stars()
-        self.draw_title()
-        self.create_button()
-        self.animate_stars()
-
-    def create_stars(self):
-        """Cria e posiciona estrelas para a tela de título e armazena suas propriedades para animação."""
-        self.stars = []
-        for _ in range(100):
-            while True:
-                x = random.randint(0, 400)
-                y = random.randint(0, 420)
-                if not (100 <= y <= 150 and 150 <= x <= 250) and not (
-                    300 <= y <= 350 and 150 <= x <= 250
-                ):
-                    break
-
-            size = random.choice([1, 1, 1, 2, 2, 3])
-            star = self.canvas.create_oval(
-                x, y, x + size, y + size, fill=self.get_star_color(), outline=""
-            )
-            self.stars.append(
-                {
-                    "id": star,
-                    "timer": random.randint(10, 40),
-                    "base_brightness": random.choice([50, 100, 150]),
-                }
-            )
-            self.canvas.lower(star)
-
-    def get_star_color(self, brightness=None):
-        brightness = brightness or random.choice([50, 100, 150])
-        return f"#{brightness:02x}{brightness:02x}{brightness:02x}"
-
-    def animate_stars(self):
-        """Atualiza dinamicamente o brilho das estrelas para efeito de animação."""
-        if not self.canvas.winfo_exists():
-            return
-
-        for star in self.stars:
-            star["timer"] -= 1
-
-            if star["timer"] <= 0:
-                new_brightness = star["base_brightness"] + random.randint(-20, 30)
-                new_brightness = max(30, min(new_brightness, 180))
-
-                self.canvas.itemconfig(
-                    star["id"], fill=self.get_star_color(new_brightness)
-                )
-                star["timer"] = random.randint(15, 25)
-
-        self.master.after(100, self.animate_stars)
-
-    def draw_title(self):
-        """Desenha o título 'SPACE SNAKE' com camadas de cor para um efeito de sombra."""
-        text = "SPACE SNAKE"
-        layers = [
-            {"offset": (2, 2), "color": "#002200"},
-            {"offset": (1, 1), "color": "#004400"},
-            {"offset": (0, 0), "color": "#00ff00"},
-        ]
-
-        for layer in layers:
-            self.canvas.create_text(
-                200 + layer["offset"][0],
-                125 + layer["offset"][1],
-                text=text,
-                font=("Arial Black", 36, "bold"),
-                fill=layer["color"],
-                anchor="center",
-            )
-
-    def create_button(self):
-        """Cria o botão de 'INICIAR JOGO' e associa os eventos de mouse para interação."""
-        self.btn_bg = self.canvas.create_rectangle(
-            130, 300, 270, 350, fill="#001100", outline="#00ff00", width=2
-        )
-        self.btn_text = self.canvas.create_text(
-            200,
-            325,
-            text="INICIAR JOGO",
-            font=("Arial", 14, "bold"),
-            fill="#00ff00",
-            anchor="center",
-        )
-
-        self.canvas.tag_raise(self.btn_bg)
-        self.canvas.tag_raise(self.btn_text)
-
-        self.canvas.tag_bind(
-            self.btn_bg,
-            "<Enter>",
-            lambda e: self.canvas.itemconfig(self.btn_bg, fill="#002200"),
-        )
-        self.canvas.tag_bind(
-            self.btn_bg,
-            "<Leave>",
-            lambda e: self.canvas.itemconfig(self.btn_bg, fill="#001100"),
-        )
-        self.canvas.tag_bind(self.btn_bg, "<Button-1>", self.start_game)
-        self.canvas.tag_bind(self.btn_text, "<Button-1>", self.start_game)
-
-    def start_game(self, event=None):
-        """
-        Inicia o jogo, reiniciando variáveis de controle, redesenhando canvas e começando o loop principal.
-        """
-        self.canvas.delete("all")
-        self.game_active = True
-        self.game_paused = False
-        self.snake = [(200, 200), (220, 200), (240, 200)]
-        self.direction = "right"
-        self.direction_queue = []
-        self.apple = self.generate_apple()
-        self.score = 0
-        self.apples_eaten = 0
-        self.speed = 120
-        self.powerup_active = None
-        self.draw_stars()
-        self.draw_snake()
-        self.draw_apple()
-        self.update_score_display()
-        self.update()
-
-    def draw_stars(self):
-        """Desenha estrelas no fundo do canvas com efeito de profundidade."""
-        for _ in range(150):  # Aumentado o número de estrelas
-            x = random.randint(0, 400)
-            y = random.randint(0, 400)
-            size = random.randint(1, 3)
-            # Criar estrelas com diferentes níveis de brilho para dar sensação de profundidade
-            brightness = random.randint(100, 255)
-            # Estrelas menores ficam mais escuras para simular distância
-            if size == 1:
-                brightness = random.randint(100, 180)
-            elif size == 3:
-                brightness = random.randint(200, 255)
-
-            # Adicionar pequeno brilho ao redor das estrelas maiores
-            if size >= 2 and random.random() > 0.7:
-                glow_size = size + random.randint(1, 3)
-                # Corrigido: Usar int() para converter valores divididos por float para inteiro
-                glow_brightness = int(brightness // 2)  # Metade do brilho para o brilho
-                self.canvas.create_oval(
-                    x - glow_size // 2,
-                    y - glow_size // 2,
-                    x + size + glow_size // 2,
-                    y + size + glow_size // 2,
-                    fill="",
-                    outline=f"#{glow_brightness:02x}{glow_brightness:02x}{glow_brightness:02x}",
-                    width=1,
-                )
-
-            self.canvas.create_oval(
-                x,
-                y,
-                x + size,
-                y + size,
-                fill=f"#{brightness:02x}{brightness:02x}{brightness:02x}",
-                outline="",
-            )
-
-    def generate_apple(self):
-        # Usa as variáveis de dimensão para garantir que a maçã apareça dentro dos limites corretos
-        x = random.randint(0, (self.game_width // self.cell_size) - 1) * self.cell_size
-        y = random.randint(0, (self.game_height // self.cell_size) - 1) * self.cell_size
-        self.planet_color = random.choice(
-            [
-                ("#0047AB", "#89CFF0", "#00008B"),
-                ("#964B00", "#D2691E", "#8B4513"),
-                ("#808080", "#A9A9A9", "#696969"),
-                ("#8B0000", "#FF4500", "#8B4513"),
-            ]
-        )
-        # Gera crateras fixas para os planetas
-        self.apple_craters = []
-        for _ in range(3):
-            cx = random.randint(x + 2, x + 18)
-            cy = random.randint(y + 2, y + 18)
-            self.apple_craters.append((cx, cy))
-        return (x, y)
-
-    def draw_snake(self):
-        self.canvas.delete("snake")
-
-        # Cor base da cobra depende do powerup ativo
-        if self.powerup_active == "invincible":
-            base_color = "#FFD700"  # Dourado para invencibilidade
-            glow_color = "#FFFFA0"  # Brilho amarelo claro
-            shadow_color = "#B8860B"  # Sombra dourada escura
-        else:
-            base_color = "#00CC00"  # Verde vivo
-            glow_color = "#80FF80"  # Brilho verde claro
-            shadow_color = "#006600"  # Sombra verde escura
-
-        # Desenha cada segmento da cobra
-        for i, (x, y) in enumerate(self.snake):
-            # Cria um efeito de sombra projetada para profundidade
-            offset = 3
-            self.canvas.create_rectangle(
-                x + offset,
-                y + offset,
-                x + 20 + offset,
-                y + 20 + offset,
-                fill="#222222",
-                outline="",
-                tag="snake",  # type: ignore
-            )  # type: ignore
-
-            # Desenha o segmento principal com gradiente simulado
-            self.canvas.create_rectangle(
-                x,
-                y,
-                x + 20,
-                y + 20,
-                fill=base_color,
-                outline=shadow_color,
-                width=1,
-                tag="snake",  # type: ignore
-            )  # type: ignore
-
-            # Se for a cabeça da cobra (último elemento)
-            if i == len(self.snake) - 1:
-                # Olhos da cobra
-
-                # Determina a posição dos olhos baseado na direção
-                if self.direction == "right":
-                    eyes = [(x + 15, y + 5), (x + 15, y + 15)]
-                elif self.direction == "left":
-                    eyes = [(x + 5, y + 5), (x + 5, y + 15)]
-                elif self.direction == "up":
-                    eyes = [(x + 5, y + 5), (x + 15, y + 5)]
-                else:  # down
-                    eyes = [(x + 5, y + 15), (x + 15, y + 15)]
-
-                # Desenha os olhos
-                for ex, ey in eyes:
-                    # Contorno preto do olho
-                    self.canvas.create_oval(
-                        ex - 3,
-                        ey - 3,
-                        ex + 3,
-                        ey + 3,
-                        fill="white",
-                        outline="black",
-                        width=1,
-                        tag="snake",  # type: ignore
-                    )  # type: ignore
-                    # Pupila
-                    self.canvas.create_oval(
-                        ex - 1,
-                        ey - 1,
-                        ex + 1,
-                        ey + 1,
-                        fill="black",
-                        outline="",
-                        tag="snake",  # type: ignore
-                    )  # type: ignore
-
-            # Reflexo superior-esquerdo (efeito de luz)
-            if i < len(self.snake) - 1 or self.direction in ["down", "right"]:
-                self.canvas.create_polygon(
-                    x,
-                    y,
-                    x + 6,
-                    y,
-                    x,
-                    y + 6,
-                    fill=glow_color,
-                    outline="",
-                    tag="snake",  # type: ignore
-                )  # type: ignore
-
-            # Padrão de escamas na cobra (linhas horizontais e verticais)
-            if i % 2 == 0:  # Alterna o padrão das escamas
-                for j in range(4):
-                    self.canvas.create_line(
-                        x + 5 * j,
-                        y,
-                        x + 5 * j,
-                        y + 20,
-                        fill=shadow_color,
-                        width=1,
-                        tag="snake",  # type: ignore
-                    )  # type: ignore
-            else:
-                for j in range(4):
-                    self.canvas.create_line(
-                        x,
-                        y + 5 * j,
-                        x + 20,
-                        y + 5 * j,
-                        fill=shadow_color,
-                        width=1,
-                        tag="snake",  # type: ignore
-                    )  # type: ignore
-
-            # Adiciona um detalhe de brilho se for invencível
-            if self.powerup_active == "invincible" and random.random() > 0.7:
-                sparkle_x = x + random.randint(5, 15)
-                sparkle_y = y + random.randint(5, 15)
-                self.canvas.create_text(
-                    sparkle_x,
-                    sparkle_y,
-                    text="✦",
-                    fill="white",
-                    font=("Arial", 8),
-                    tag="snake",  # type: ignore
-                )  # type: ignore
-
-    def draw_apple(self):
-        self.canvas.delete("apple")
-        x, y = self.apple
-        size = 20
-        base, mid, dark = self.planet_color
-
-        # Desenha sombra mais suave com degradê
-        for i in range(4, 0, -1):
-            alpha = 40 + i * 40  # Transparência simulada com tons de cinza
-            shadow_color = f"#{alpha:02x}{alpha:02x}{alpha:02x}"
-            offset = i + 2
-            self.canvas.create_oval(
-                x + offset,
-                y + offset,
-                x + size + offset - i,
-                y + size + offset - i,
-                fill=shadow_color,
-                outline="",
-                tag="apple",  # type: ignore
-            )  # type: ignore
-
-        # Base do planeta (círculo principal)
-        self.canvas.create_oval(
-            x,
-            y,
-            x + size,
-            y + size,
-            fill=base,
-            outline=dark,
-            width=2,
-            tag="apple",  # type: ignore
-        )  # type: ignore
-
-        # Superfície do planeta (variação de cor)
-        self.canvas.create_oval(
-            x + 4,
-            y + 4,
-            x + size - 4,
-            y + size - 4,
-            fill=mid,
-            outline="",
-            tag="apple",  # type: ignore
-        )  # type: ignore
-
-        # Crateras com efeito de profundidade
-        for cx, cy in self.apple_craters:
-            crater_size = random.randint(3, 5)
-            # Sombra da cratera
-            self.canvas.create_oval(
-                cx + 1,
-                cy + 1,
-                cx + crater_size + 1,
-                cy + crater_size + 1,
-                fill="black",
-                outline="",
-                width=0,
-                tag="apple",  # type: ignore
-            )  # type: ignore
-            # Cratera
-            self.canvas.create_oval(
-                cx,
-                cy,
-                cx + crater_size,
-                cy + crater_size,
-                fill=dark,
-                outline="black",
-                width=1,
-                tag="apple",  # type: ignore
-            )  # type: ignore
-
-        # Reflexo de luz na parte superior (brilho)
-        self.canvas.create_arc(
-            x + 3,
-            y + 3,
-            x + size - 3,
-            y + size - 3,
-            start=20,
-            extent=60,
-            style=tk.ARC,
-            outline="white",
-            width=2,
-            tag="apple",  # type: ignore
-        )  # type: ignore
-
-        # Brilho adicional cintilante
-        light_x = x + random.randint(4, 8)
-        light_y = y + random.randint(4, 8)
-        self.canvas.create_oval(
-            light_x,
-            light_y,
-            light_x + 3,
-            light_y + 3,
-            fill="white",
-            outline="",
-            tag="apple",  # type: ignore
-        )  # type: ignore
-
-    def update_score_display(self):
-        speed_percent = int((120 / self.speed) * 100)
-        powerup_text = ""
-        if self.powerup_active:
-            if self.powerup_active == "bonus_points":
-                powerup_text = " | Bônus Coletado!"
-            else:
-                remaining = int(self.powerup_end_time - time.time())
-                powerup_text = f" | {self.powerup_active.capitalize()} ({remaining}s)"
-
-        self.score_display.config(
-            text=f"Pontuação: {self.score} | Velocidade: {speed_percent}%{powerup_text}"
-        )
-
-    def update(self):
-        if not self.game_active or self.game_paused:
-            return
-
-        if self.powerup_active and time.time() > self.powerup_end_time:
-            self.deactivate_powerup()
-
-        if (
-            not self.active_powerup
-            and time.time() - self.powerup_spawn_time > self.powerup_cooldown
-            and random.random() < 0.3
-        ):
-            self.spawn_powerup()
-
-        if self.direction_queue:
-            new_direction = self.direction_queue.pop(0)
-            if (
-                new_direction == "up"
-                and self.direction != "down"
-                or new_direction == "down"
-                and self.direction != "up"
-                or new_direction == "left"
-                and self.direction != "right"
-                or new_direction == "right"
-                and self.direction != "left"
-            ):
-                self.direction = new_direction
-
-        head = self.snake[-1]
-        new_head = {
-            "right": (head[0] + self.cell_size, head[1]),
-            "left": (head[0] - self.cell_size, head[1]),
-            "up": (head[0], head[1] - self.cell_size),
-            "down": (head[0], head[1] + self.cell_size),
-        }[self.direction]
-
-        # Implementação do "wrap around" no modo invencível
-        if self.powerup_active == "invincible":
-            x, y = new_head
-            # Ajusta a posição se ultrapassar as bordas usando as variáveis de dimensão
-            if x < 0:
-                x = self.game_width - self.cell_size
-            elif x >= self.game_width:
-                x = 0
-
-            if y < 0:
-                y = self.game_height - self.cell_size
-            elif y >= self.game_height:
-                y = 0
-
-            new_head = (x, y)
-
-        self.snake.append(new_head)
-
-        if self.snake[-1] == self.apple:
-            self.apples_eaten += 1
-            self.score += 10
-            self.apple = self.generate_apple()
-        else:
-            self.snake.pop(0)
-
-        # Verificação de colisão - modificada para o modo invencível
-        if not self.powerup_active == "invincible":
-            # No modo normal, qualquer colisão causa game over
-            # Usa as variáveis de dimensão para verificar os limites
-            if (
-                self.snake[-1][0] < 0
-                or self.snake[-1][0] >= self.game_width
-                or self.snake[-1][1] < 0
-                or self.snake[-1][1] >= self.game_height
-                or self.snake[-1] in self.snake[:-1]
-            ):
-                self.game_over()
-                return
-        # Modo invencível - não há verificação de colisão (removida a verificação com o corpo)
-
-        if (
-            self.active_powerup
-            and (new_head[0], new_head[1]) == self.active_powerup["pos"]
-        ):
-            self.activate_powerup()
-
-        self.draw_snake()
-        self.draw_apple()
-
-        # Desenha o powerup ativo se existir
-        if self.active_powerup:
-            x, y = self.active_powerup["pos"]
-            self.draw_powerup(x, y)
-
-        # Se tiver powerup ativo, adicionar efeitos visuais
-        if self.powerup_active == "invincible" and random.random() > 0.8:
-            # Adiciona um rastro de partículas para invencibilidade
-            x, y = self.snake[-1]
-            sparkle_x = x + random.randint(-5, 25)
-            sparkle_y = y + random.randint(-5, 25)
-            sparkle = self.canvas.create_text(
-                sparkle_x,
-                sparkle_y,
-                text="✦",
-                fill="#FFD700",
-                font=("Arial", 8),
-                tags="effect",
-            )
-            # Remove o efeito após um tempo
-            self.master.after(300, lambda s=sparkle: self.canvas.delete(s))
-
-        elif self.powerup_active == "speed" and random.random() > 0.8:
-            # Adiciona um rastro de velocidade
-            if len(self.snake) >= 2:
-                x, y = self.snake[-2]  # Posição anterior da cabeça
-                trail = self.canvas.create_oval(
-                    x + 5,
-                    y + 5,
-                    x + 15,
-                    y + 15,
-                    fill="#87CEFA",
-                    outline="",
-                    tags="effect",
-                )
-                # Desaparece gradualmente
-                self.master.after(
-                    100, lambda t=trail: self.canvas.itemconfig(t, fill="#ADD8E6")
-                )
-                self.master.after(200, lambda t=trail: self.canvas.delete(t))
-
-        self.update_score_display()
-        self.master.after(self.speed, self.update)
-
-    def spawn_powerup(self):
-        types = [
-            ("invincible", "gold", 10),
-            ("speed", "deep sky blue", 15),
-            ("bonus_points", "medium orchid", 0),
-        ]
-        power_type, color, duration = random.choice(types)
-
-        # Usa as variáveis de dimensão para o posicionamento
-        while True:
-            x = (
-                random.randint(0, (self.game_width // self.cell_size) - 1)
-                * self.cell_size
-            )
-            y = (
-                random.randint(0, (self.game_height // self.cell_size) - 1)
-                * self.cell_size
-            )
-            if (x, y) not in self.snake and (x, y) != self.apple:
-                break
-
-        self.active_powerup = {
-            "type": power_type,
-            "pos": (x, y),
-            "duration": duration,
-            "color": color,
-        }
-        self.draw_powerup(x, y)
-        self.powerup_spawn_time = time.time()
-
-    def draw_powerup(self, x, y):
-        self.canvas.delete("powerup")
-        power_type = self.active_powerup["type"]
-        color = self.active_powerup["color"]
-
-        # Sombra do powerup
-        for i in range(3, 0, -1):
-            shadow_opacity = 60 + i * 30
-            shadow_color = (
-                f"#{shadow_opacity:02x}{shadow_opacity:02x}{shadow_opacity:02x}"
-            )
-            offset = i + 1
-            self.canvas.create_oval(
-                x + offset,
-                y + offset,
-                x + 20 + offset - i,
-                y + 20 + offset - i,
-                fill=shadow_color,
-                outline="",
-                tags="powerup",
-            )
-
-        # Base do powerup
-        self.canvas.create_oval(
-            x, y, x + 20, y + 20, fill=color, outline="white", width=2, tags="powerup"
-        )
-
-        # Adiciona efeito brilhante ao redor
-        for i in range(1, 4):
-            glow_alpha = 120 - i * 30
-            glow_color = (
-                color
-                if i == 1
-                else f"#{glow_alpha:02x}{glow_alpha:02x}{glow_alpha:02x}"
-            )
-
-            self.canvas.create_oval(
-                x - i * 2,
-                y - i * 2,
-                x + 20 + i * 2,
-                y + 20 + i * 2,
-                outline=glow_color,
-                width=1,
-                dash=(i * 2, i),
-                tags="powerup",
-            )
-
-        # Adiciona um símbolo diferente para cada tipo de powerup
-        symbol = "⚡"  # padrão
-        if power_type == "invincible":
-            symbol = "★"
-        elif power_type == "speed":
-            symbol = "⚡"
-        elif power_type == "bonus_points":
-            symbol = "✱"
-
-        self.canvas.create_text(
-            x + 10,
-            y + 10,
-            text=symbol,
-            fill="white",
-            font=("Arial", 12, "bold"),
-            tags="powerup",
-        )
-
-        # Reflexo de luz (efeito 3D)
-        self.canvas.create_arc(
-            x + 5,
-            y + 5,
-            x + 15,
-            y + 15,
-            start=20,
-            extent=60,
-            style=tk.ARC,
-            outline="white",
-            width=2,
-            tags="powerup",
-        )
-
-    def activate_powerup(self):
-        power_type = self.active_powerup["type"]
-        duration = self.active_powerup["duration"]
-
-        self.powerup_active = power_type
-        self.powerup_end_time = (
-            time.time() + duration if power_type != "bonus_points" else 0
-        )
-
-        if power_type == "speed":
-            self.speed = max(50, self.speed - 30)
-        elif power_type == "bonus_points":
-            self.score += 150
-            self.powerup_active = None
-
-        self.canvas.delete("powerup")
-        self.active_powerup = None
-        self.draw_snake()
-        self.update_score_display()
-
-    def deactivate_powerup(self):
-        if self.powerup_active == "speed":
-            self.speed += 30
-        self.powerup_active = None
-        self.draw_snake()
-        self.update_score_display()
-
-    def toggle_pause(self, event=None):
-        if self.game_active:
-            self.game_paused = not self.game_paused
-            status = "PAUSADO | " if self.game_paused else ""
-            self.score_display.config(text=f"{status}Pontuação: {self.score}")
-            if not self.game_paused:
-                self.update()
-
-    def game_over(self):
-        self.game_active = False
-        self.canvas.delete("all")
-
-        # Fundo mais detalhado para a tela de fim de jogo
-        self.draw_stars()
-
-        # Adiciona um overlay semi-transparente - ajustado para as dimensões do jogo
-        self.canvas.create_rectangle(
-            0, 0, self.game_width, self.game_height, fill="#000000", stipple="gray50"
-        )
-
-        # Título de fim de jogo com efeito de profundidade
-        for i in range(3, 0, -1):
-            offset = i * 2
-            # Corrigido: Usar cálculos de inteiros apenas
-            red_value = 100 - i * 30
-            color = f"#{red_value:02x}0000"  # Tons de vermelho
-            self.canvas.create_text(
-                200 + offset,
-                150 + offset,
-                text="Fim de Jogo!",
-                font=("Arial Black", 24),
-                fill=color,
-            )
-
-        self.canvas.create_text(
-            200,
-            150,
-            text="Fim de Jogo!",
-            font=("Arial Black", 24, "bold"),
-            fill="#FF3333",
-        )
-
-        # Pontuação com efeito de sombra
-        self.canvas.create_text(
-            202,
-            202,
-            text=f"Pontuação Final: {self.score}",
-            font=("Arial", 16),
-            fill="#333333",
-        )
-        self.canvas.create_text(
-            200,
-            200,
-            text=f"Pontuação Final: {self.score}",
-            font=("Arial", 16),
-            fill="white",
-        )
-
-        if self.is_new_high_score():
-            # Destaque para novo recorde
-            self.canvas.create_text(
-                200,
-                230,
-                text="NOVO RECORDE!",
-                font=("Arial", 14, "bold"),
-                fill="#FFD700",
-            )
-            self.request_player_name()
-        else:
-            self.show_top_scores()
-
-        # Botão de reinício com estilo 3D
-        self.start_button = tk.Button(
-            self.master,
-            text="🔄 Jogar Novamente",
-            command=self.restart_game,
-            bg="#1E88E5",
-            fg="white",
-            font=("Arial", 12, "bold"),
-            relief="raised",
-            borderwidth=3,
-            padx=15,
-            pady=8,
-            activebackground="#0D47A1",
-            activeforeground="white",
-        )
-        self.start_button.place(relx=0.5, rely=0.9, anchor="center")
-
-    def is_new_high_score(self):
-        try:
-            with open("scoresnake.dat", "r") as file:
-                scores = [int(line.strip().split(",")[1]) for line in file.readlines()]
-        except FileNotFoundError:
-            scores = []
-
-        return len(scores) < 3 or self.score > (min(scores) if scores else 0)
-
-    def request_player_name(self):
-        name = simpledialog.askstring(
-            "Nome do Jogador", "Digite seu nome (máx. 6 caracteres):"
-        )
-        if not name or name.strip() == "":
-            messagebox.showerror("Erro", "Nome inválido! O score não será salvo.")
-            self.show_top_scores()
-            return
-        if len(name) > 6:
-            messagebox.showerror("Erro", "Nome deve ter no máximo 6 caracteres!")
-            self.request_player_name()
-            return
-        self.save_score(name)
-
-    def save_score(self, name):
-        try:
-            with open("scoresnake.dat", "r") as file:
-                scores = [line.strip().split(",") for line in file.readlines()]
-        except FileNotFoundError:
-            scores = []
-
-        scores.append([name, str(self.score)])
-        scores.sort(key=lambda x: int(x[1]), reverse=True)
-        scores = scores[:3]
-
-        with open("scoresnake.dat", "w") as file:
-            for entry in scores:
-                file.write(f"{entry[0]},{entry[1]}\n")
-
-        self.show_top_scores()
-
-    def show_top_scores(self):
-        y_position = 250
-        self.canvas.create_text(
-            200, y_position, text="Top 3 Scores:", font=("Arial", 16), fill="white"
-        )
-
-        try:
-            with open("scoresnake.dat", "r") as file:
-                scores = [line.strip().split(",") for line in file.readlines()]
-
-            for i, (name, score) in enumerate(scores[:3]):
-                self.canvas.create_text(
-                    200,
-                    y_position + 30 + (i * 30),
-                    text=f"{i + 1}. {name}: {score}",
-                    font=("Arial", 14),
-                    fill="white",
-                )
-        except FileNotFoundError:
-            self.canvas.create_text(
-                200,
-                y_position + 30,
-                text="Nenhum recorde registrado",
-                font=("Arial", 14),
-                fill="white",
-            )
-
-    def restart_game(self):
-        self.start_button.place_forget()
-        self.start_game()
-
-    def up(self, event):
-        self.direction_queue.append("up")
-
-    def left(self, event):
-        self.direction_queue.append("left")
-
-    def down(self, event):
-        self.direction_queue.append("down")
-
-    def right(self, event):
-        self.direction_queue.append("right")
-
-
 if __name__ == "__main__":
-    cleanup_old_temp_dirs()  # Função de limpeza de pasta temporaria MEI na inicialização
-    # Inicializa com ttkbootstrap para estilo moderno
+    Updater.remove_leftovers()
     root = ttk.Window(themename="flatly")
     app = SupportApp(root)
     root.mainloop()

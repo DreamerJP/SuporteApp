@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+Script/build/
+Script/dist/
+Script/config.txt
+Script/texts.json
+Script/notepad.json
+Script/scoresnake.dat
+*.tmp
